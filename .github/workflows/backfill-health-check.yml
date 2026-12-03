@@ -46,8 +46,8 @@ on:
         description: "Instead of the check: why MACD - RSI - 15 MIN's live run hasn't traded -- its state, the PCR today, fresh up-crosses since it started and whether they fit a slot; names and prices to the private Telegram chat only (backend/scripts/macd_live_check.py)"
         type: boolean
         default: false
-      friday_check:
-        description: "Instead of the check: 52 Week High Breakout's open positions at last Friday's 3 PM against their 10-week MA, no trades; names and prices to the private Telegram chat only (backend/scripts/week_high_friday_check.py)"
+      week_high_backtest:
+        description: "Instead of the check: backtest 52 Week High Breakout, version 3 (now) against version 4 (daily check, 26-week high, top-2 profit booking, 5-day cap) over the stored daily candles; counts and % here, rupees and every trade to the private Telegram chat only (backend/scripts/week_high_v4_backtest.py)"
         type: boolean
         default: false
       breakout_backtest:
@@ -139,7 +139,7 @@ jobs:
           OI_PREVIEW: ${{ inputs.oi_preview }}
           KOTAK_DATA_CHECK: ${{ inputs.kotak_data_check }}
           BREAKOUT_BACKTEST: ${{ inputs.breakout_backtest }}
-          FRIDAY_CHECK: ${{ inputs.friday_check }}
+          WEEK_HIGH_BACKTEST: ${{ inputs.week_high_backtest }}
           MACD_LIVE_CHECK: ${{ inputs.macd_live_check }}
           OI_CHART_CHECK: ${{ inputs.oi_chart_check }}
           CONTI_CALENDAR_CHECK: ${{ inputs.conti_calendar_check }}
@@ -567,9 +567,9 @@ jobs:
             exit 0
           fi
 
-          if [ "${FRIDAY_CHECK:-false}" = "true" ]; then
-            echo "== 52 Week High Breakout: open positions at last Friday's 3 PM (names and prices to the private Telegram chat only; counts here)"
-            py_file=$(vps 'f=$(mktemp /tmp/friday-XXXXXX.py) && cat > "$f" && echo "$f"' < backend/scripts/week_high_friday_check.py)
+          if [ "${WEEK_HIGH_BACKTEST:-false}" = "true" ]; then
+            echo "== 52 Week High Breakout backtested: version 3 (now) against version 4 (counts and % here; rupees and every trade to the private Telegram chat only)"
+            py_file=$(vps 'f=$(mktemp /tmp/weekhigh-XXXXXX.py) && cat > "$f" && echo "$f"' < backend/scripts/week_high_v4_backtest.py)
             remote py "$py_file"
             exit 0
           fi
