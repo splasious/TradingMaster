@@ -1,11 +1,13 @@
 """52 Week High Breakout (native_strategies/week_high_breakout_52.py; weekly
-29 Oct, the Friday 3 PM check 30 Oct): 500 NSE stocks on weekly candles,
-checked once a week -- Friday, or the trading day before when Friday is an
-NSE holiday -- at 15:00, this week's candle its stored days plus today's
-from Kite's quote, its close the live price. First the stocks held whose
-week closes below their 10-week MA of (O+H+L+C)/4 are sold, then the stocks
-whose price is above the highest high of the 52 weeks before are bought,
-strongest first, up to 10."""
+29 Oct, the Friday 3 PM check 30 Oct, version 4 3 Dec): 500 NSE stocks on
+weekly candles, checked every trading day at 15:00, this week's candle its
+stored days plus today's from Kite's quote, its close the live price. On
+the week's check day -- Friday, or the trading day before when Friday is an
+NSE holiday -- the stocks held whose week closes below their 10-week MA of
+(O+H+L+C)/4 are sold; every day the 2 holdings with the highest % profit
+are sold, then any with 5 trading days in its slot; then the stocks whose
+price is above the highest high of the 26 weeks before are bought,
+strongest first, up to 10 -- not one sold that day."""
 
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
@@ -122,9 +124,13 @@ class Market:
         await self.db.commit()
         return ctx
 
-    def hold(self, symbol: str, entry: float, opened: datetime, quantity: float = 100.0) -> dict:
-        return {"instrument_id": str(self.stocks[symbol].id), "quantity": quantity, "entry_price": entry,
-                "opened_at": opened.astimezone(timezone.utc).isoformat(), "breakout_pct": 3.0, "breakout_week": "2026-10-26"}
+    def hold(self, symbol: str, entry: float, opened: datetime, quantity: float = 100.0, slot_since: date | None = None) -> dict:
+        """A holding; without `slot_since`, one from version 3."""
+        leg = {"instrument_id": str(self.stocks[symbol].id), "quantity": quantity, "entry_price": entry,
+               "opened_at": opened.astimezone(timezone.utc).isoformat(), "breakout_pct": 3.0, "breakout_week": "2026-10-26"}
+        if slot_since is not None:
+            leg["slot_since"] = slot_since.isoformat()
+        return leg
 
     async def trades(self) -> list[PaperNativeTrade]:
         return (await self.db.execute(select(PaperNativeTrade).order_by(PaperNativeTrade.closed_at))).scalars().all()
@@ -141,8 +147,15 @@ def test_the_rules():
     assert wk.check_day(date(2026, 11, 2)) == FRI
     assert wk.check_day(date(2026, 9, 28)) == date(2026, 10, 1)  # Fri 2 Oct, Gandhi Jayanti: Thursday
     assert wk.check_day(date(2026, 12, 21)) == date(2026, 12, 24)  # Christmas Friday
-    assert wk._next_check(at(FRI, 14, 59)) == "Fri 06-Nov 15:00" and wk._next_check(at(FRI, 15, 0)) == "Fri 13-Nov 15:00"
-    assert wk._next_check(at(date(2026, 9, 30), 10, 0)) == "Thu 01-Oct 15:00"
+    # version 4: every trading day at 15:00 -- Tue 10 Nov (Diwali Balipratipada) and Fri 2 Oct (Gandhi Jayanti) skipped
+    assert wk._next_check(at(FRI, 14, 59)) == "Fri 06-Nov 15:00" and wk._next_check(at(FRI, 15, 0)) == "Mon 09-Nov 15:00"
+    assert wk._next_check(at(date(2026, 11, 9), 15, 30)) == "Wed 11-Nov 15:00"
+    assert wk._next_check(at(date(2026, 9, 30), 10, 0)) == "Wed 30-Sep 15:00"
+    assert wk._next_check(at(date(2026, 10, 1), 15, 0)) == "Mon 05-Oct 15:00"
+    assert wk.trading_days_between(date(2026, 10, 30), date(2026, 11, 6)) == 5
+    assert wk.trading_days_between(date(2026, 11, 4), date(2026, 11, 11)) == 4  # Tue 10 Nov a holiday
+    assert wk.trading_days_between(FRI, FRI) == 0
+    assert (wk.BREAKOUT_CANDLES, wk.MA_CANDLES, wk.MAX_POSITIONS, wk.PROFIT_BOOK, wk.MAX_HOLD_DAYS) == (26, 10, 10, 2, 5)
     days = [{"day": d, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5} for d in trading_days(date(2026, 10, 26), date(2026, 11, 5))]
     today = {"day": FRI, "open": 100.0, "high": 106.0, "low": 95.0, "close": 104.0}
     w = wk.week_so_far(days, today, date(2026, 11, 2), FRI)
@@ -151,33 +164,37 @@ def test_the_rules():
     assert wk.week_so_far(days, None, date(2026, 11, 2), FRI) is None  # no quote
     assert wk.week_so_far([d for d in days if d["day"] != date(2026, 11, 4)], today, date(2026, 11, 2), FRI) is None  # Wednesday not stored
     assert wk.week_so_far([d for d in days if d["day"] != date(2026, 10, 30)], today, date(2026, 11, 2), FRI) is None  # last Friday not stored
-    flat = [{"open": 99.0, "high": 100.0, "low": 98.0, "close": 99.0}] * 52
+    flat = [{"open": 99.0, "high": 100.0, "low": 98.0, "close": 99.0}] * 26
     assert wk.breakout(flat + [{"open": 99, "high": 104, "low": 99, "close": 103}]) == pytest.approx(3.0)
-    assert wk.breakout(flat[1:] + [{"open": 99, "high": 104, "low": 99, "close": 103}]) is None  # 52 weeks needed before it
+    assert wk.breakout(flat[1:] + [{"open": 99, "high": 104, "low": 99, "close": 103}]) is None  # 26 weeks needed before it
+    older_high = [{"open": 99.0, "high": 110.0, "low": 98.0, "close": 99.0}] * 26  # a higher high 27-52 weeks back doesn't count
+    assert wk.breakout(older_high + flat + [{"open": 99, "high": 104, "low": 99, "close": 103}]) == pytest.approx(3.0)
     assert len(wk.STOCK_UNIVERSE) == len(set(wk.STOCK_UNIVERSE)) == 500
 
 
-async def test_nothing_trades_before_fridays_3pm(market):
+async def test_every_trading_day_checks_at_3pm_and_not_before(market):
     a = STOCKS[0]
-    await market.history()
+    thursday = date(2026, 11, 5)
+    await market.history(last=date(2026, 11, 4))
     market.flat_quotes(**{a: (99.0, 104.0, 99.0, 103.0)})
-    thursday = await market.check(at(date(2026, 11, 5), 15, 0, 5))
-    assert thursday.state["holdings"] == {} and "next check Fri 06-Nov 15:00" in thursday._last_reason
-    early = await market.check(at(FRI, 14, 59))
-    assert early.state["holdings"] == {} and early._wake_at == at(FRI, 15, 0).astimezone(timezone.utc)
+    early = await market.check(at(thursday, 14, 59))
+    assert early.state["holdings"] == {} and early._wake_at == at(thursday, 15, 0).astimezone(timezone.utc)
+    assert "next check Thu 05-Nov 15:00" in early._last_reason
+    checked = await market.check(at(thursday, 15, 0, 5))  # a Thursday: bought, as any trading day
+    assert set(checked.state["holdings"]) == {a} and "next check Fri 06-Nov 15:00" in checked._last_reason
 
 
-async def test_a_52_week_high_at_3pm_is_bought_at_the_live_price(market):
+async def test_a_26_week_high_at_3pm_is_bought_at_the_live_price(market):
     a = STOCKS[0]
     await market.history()
-    market.flat_quotes(**{a: (99.0, 104.0, 99.0, 103.0)})  # 3% over the 52-week high of 100
+    market.flat_quotes(**{a: (99.0, 104.0, 99.0, 103.0)})  # 3% over the 26-week high of 100
     ctx = await market.check(at(FRI, 15, 0, 5))
     leg = ctx.state["holdings"][a]
     assert leg["quantity"] == float(int(CASH / 10 / 103.0)) and leg["entry_price"] == 103.0 and leg["breakout_pct"] == 3.0
-    assert leg["breakout_week"] == "2026-11-02" and ctx._last_signal == "BUY"
-    assert f"{a} @ 103.00 (+3.00% over its 52-week high)" in ctx._last_reason and "next check Fri 13-Nov 15:00" in ctx._last_reason
+    assert leg["breakout_week"] == "2026-11-02" and leg["slot_since"] == "2026-11-06" and ctx._last_signal == "BUY"
+    assert f"{a} @ 103.00 (+3.00% over its 26-week high)" in ctx._last_reason and "next check Mon 09-Nov 15:00" in ctx._last_reason
     assert ctx.state["check"]["waiting"] == 0 and len(ctx.state["check"]["decided"]) == 12
-    again = await market.check(at(FRI, 15, 10))  # once a week
+    again = await market.check(at(FRI, 15, 10))  # once a day
     assert set(again.state["holdings"]) == {a} and again._last_action == "hold"
 
 
@@ -237,13 +254,17 @@ async def test_a_stock_without_a_quote_or_a_day_is_looked_at_again_a_minute_late
     assert set(later.state["holdings"]) == {a, b} and later.state["check"]["waiting"] == 0
 
 
-async def test_a_friday_holiday_moves_the_check_to_thursday(market):
+async def test_the_ma_exit_is_on_the_weeks_check_day_only_thursday_when_friday_is_a_holiday(market):
     a = STOCKS[0]
     await market.history(last=date(2026, 9, 30), first=date(2026, 9, 28) - timedelta(weeks=60))
-    market.flat_quotes(**{a: (99.0, 104.0, 99.0, 103.0)})
+    market.deployment.state = {"holdings": {a: market.hold(a, 103.0, at(date(2026, 9, 25), 15, 0), slot_since=date(2026, 9, 28))}}
+    market.flat_quotes(**{a: (96.0, 97.0, 90.0, 91.0)})  # under its 10-week MA, and at a loss
+    wednesday = await market.check(at(date(2026, 9, 30), 15, 0, 5))
+    assert a in wednesday.state["holdings"] and await market.trades() == []  # not the week's check day
     ctx = await market.check(at(date(2026, 10, 1), 15, 0, 5))  # Thu 1 Oct: Fri 2 Oct is Gandhi Jayanti
-    assert set(ctx.state["holdings"]) == {a} and ctx.state["holdings"][a]["breakout_week"] == "2026-09-28"
-    assert "next check Fri 09-Oct 15:00" in ctx._last_reason
+    [trade] = await market.trades()
+    assert trade.exit_reason == "ma_exit" and ctx.state["holdings"] == {}
+    assert "next check Mon 05-Oct 15:00" in ctx._last_reason
 
 
 async def test_without_a_kite_login_nothing_trades_and_it_says_why(market):

@@ -2,6 +2,22 @@
 52 Week High Breakout -- 500 NSE stocks on weekly candles (native, unsandboxed)
 ================================================================================
 
+Version 4 (agreed 3-Dec-2026): a check every trading day at DECIDE_AT
+(15:00), on the live price, in this order --
+  1. on the week's CHECK day only: the 10-week MA exit, as below;
+  2. profit booking: the PROFIT_BOOK (2) holdings with the highest % profit
+     (only those in profit, not one bought that day) are sold, whatever
+     their age ("profit_booking");
+  3. the MAX_HOLD_DAYS (5) limit: any other holding with 5 trading days in
+     its slot is sold, profit or not ("max_hold") -- its slot counted from
+     the day it was bought; a holding from version 3 counts from the day
+     version 4 first ran (state "slot_since"), so nothing is sold for age at
+     once;
+  4. then free slots are filled with breakouts over the BREAKOUT_CANDLES
+     (26: half of 52) weeks before this week, strongest first, as below; a
+     stock sold that day isn't bought back the same day.
+The name stays "52 Week High Breakout"; the rest as version 3, below.
+
 As agreed on 29-Oct-2026 (weekly candles, after the daily / weekly / monthly
 backtests) and 30-Oct-2026 (the week's check on Friday at 3 PM).
 
@@ -57,9 +73,11 @@ from app.services.fo_scan.pacing import kite_quotes
 from app.services.market_data.nse_holidays import is_trading_holiday
 
 STORED = "1d"  # the weekly candles are built from these
-BREAKOUT_CANDLES = 52
+BREAKOUT_CANDLES = 26  # version 4: half of 52 (52 in versions 1-3)
 MA_CANDLES = 10
 MAX_POSITIONS = 10
+PROFIT_BOOK = 2  # version 4: the holdings with the highest % profit sold each day
+MAX_HOLD_DAYS = 5  # version 4: trading days a stock may spend in its slot
 DECIDE_AT = time(15, 0)  # the week's check: its close is the live price then
 RETRY_EVERY = timedelta(minutes=1)  # a stock without a quote yet is looked at again this often, until the close
 HISTORY_WEEKS = 56  # weeks of daily candles read: 53 finished weeks and slack for a week without trading
@@ -250,12 +268,22 @@ def week_so_far(days: list[dict], today_bar: dict | None, this_week: date, today
 
 
 def _next_check(now_ist: datetime) -> str:
-    week = monday(now_ist.date())
-    while True:
-        day = check_day(week)
-        if day is not None and (day > now_ist.date() or (day == now_ist.date() and now_ist.time() < DECIDE_AT)):
-            return f"{day:%a %d-%b} {DECIDE_AT:%H:%M}"
-        week += timedelta(weeks=1)
+    """Version 4: the next trading day's 15:00 check (today's, before 15:00)."""
+    day = now_ist.date()
+    if not (_is_trading_day(day) and now_ist.time() < DECIDE_AT):
+        day += timedelta(days=1)
+        while not _is_trading_day(day):
+            day += timedelta(days=1)
+    return f"{day:%a %d-%b} {DECIDE_AT:%H:%M}"
+
+
+def trading_days_between(start: date, end: date) -> int:
+    """Version 4: the trading days after `start` up to and including `end`."""
+    count, day = 0, start
+    while day < end:
+        day += timedelta(days=1)
+        count += _is_trading_day(day)
+    return count
 
 
 async def _sell(ctx, symbol: str, leg: dict, price: float, exit_reason: str) -> float:
@@ -303,32 +331,45 @@ async def evaluate(ctx) -> None:
     }
     held = {symbol: await ctx.db.get(Instrument, uuid.UUID(leg["instrument_id"])) for symbol, leg in holdings.items()}
 
-    # --- The week's check: Friday (or the day before an NSE holiday) at 15:00.
-    day = check_day(this_week)
+    # --- Version 4: a slot's clock -- from the day bought; a holding from version 3 from the day version 4 first ran.
+    for leg in holdings.values():
+        leg.setdefault("slot_since", today.isoformat())
+
+    # --- The check: every trading day at 15:00 (version 4); the MA exit on the week's check day (Friday, or the
+    # trading day before it in the week on an NSE holiday).
+    weekly = check_day(this_week) == today
     decide_at = datetime.combine(today, DECIDE_AT, tzinfo=IST)
-    if day == today and now_ist < decide_at:
+    if _is_trading_day(today) and now_ist < decide_at:
         ctx.wake_at(decide_at)
     check = ctx.state.get("check") or {}
     if check.get("day") != today.isoformat():
-        check = {"day": today.isoformat(), "decided": [], "waiting": None, "at": None}
+        check = {"day": today.isoformat(), "decided": [], "waiting": None, "at": None, "booked": False, "sold": []}
     due = (
-        day == today and market_open(now_ist) and now_ist >= decide_at and check["waiting"] != 0
+        _is_trading_day(today) and market_open(now_ist) and now_ist >= decide_at and check["waiting"] != 0
         and (check["at"] is None or ctx.now - datetime.fromisoformat(check["at"]) >= RETRY_EVERY)
     )
     sold, bought, passed = [], [], []
     if due:
         check["at"] = ctx.now.isoformat()
         decided = set(check["decided"])
-        look = {s: i for s, i in {**universe, **{s: i for s, i in held.items() if i is not None}}.items() if s not in decided}
-        days = await _days(ctx, [i.id for i in look.values()], this_week - timedelta(weeks=HISTORY_WEEKS), today)
-        today_bars, why_none = await _today(ctx, list(look.values()), today)
+        sold_today = set(check.get("sold") or [])
+        look = {s: i for s, i in universe.items() if s not in decided}
+        priced = {**look, **{s: i for s, i in held.items() if i is not None}}  # the held ones always: today's booking
+        days = await _days(ctx, [i.id for i in priced.values()], this_week - timedelta(weeks=HISTORY_WEEKS), today)
+        today_bars, why_none = await _today(ctx, list(priced.values()), today)
         if why_none:
             notes.append(why_none)
-        bars_of = {s: week_so_far(days.get(i.id, []), today_bars.get(i.id), this_week, today) for s, i in look.items()}
+        bars_of = {s: week_so_far(days.get(i.id, []), today_bars.get(i.id), this_week, today) for s, i in priced.items()}
         waiting = 0
 
-        # Exits first: a holding bought before this check, its week closing under its 10-week MA.
-        for symbol, leg in list(holdings.items()):
+        async def sell(symbol: str, price: float, exit_reason: str, why: str) -> None:
+            leg = holdings.pop(symbol)
+            pnl = await _sell(ctx, symbol, leg, price, exit_reason)
+            sold_today.add(symbol)
+            sold.append(f"{symbol} @ {price:,.2f} ({why}, P&L {pnl:+,.0f})")
+
+        # 1. On the week's check day: a holding bought before this check, its week closing under its 10-week MA.
+        for symbol, leg in list(holdings.items()) if weekly else []:
             if symbol in decided or held.get(symbol) is None:
                 continue
             if datetime.fromisoformat(leg["opened_at"]) >= decide_at:
@@ -343,15 +384,35 @@ async def evaluate(ctx) -> None:
             if ma is None or bars[-1]["close"] >= ma:
                 continue
             price = bars[-1]["close"]
-            holdings.pop(symbol)
-            pnl = await _sell(ctx, symbol, leg, price, "ma_exit")
-            sold.append(f"{symbol} @ {price:,.2f} (week to {today:%d-%b} at {DECIDE_AT:%H:%M}: {price:,.2f} < its 10-week MA {ma:,.2f}, "
-                        f"P&L {pnl:+,.0f})")
+            await sell(symbol, price, "ma_exit", f"week to {today:%d-%b} at {DECIDE_AT:%H:%M}: {price:,.2f} < its 10-week MA {ma:,.2f}")
 
-        # Then this week's breakouts, strongest first, while a slot is free.
+        # 2-3. Version 4, every trading day once: the top PROFIT_BOOK by % profit, then the MAX_HOLD_DAYS limit.
+        if not check.get("booked") and not waiting:
+            older = {symbol: leg for symbol, leg in holdings.items()
+                     if held.get(symbol) is not None and datetime.fromisoformat(leg["opened_at"]).astimezone(IST).date() < today}
+            prices = {symbol: (today_bars.get(held[symbol].id) or {}).get("close") for symbol in older}
+            missing = [symbol for symbol, price in prices.items() if not price]
+            if missing:
+                waiting += len(missing)  # every price first: the ranking needs them all
+            else:
+                gains = sorted(((prices[s] / leg["entry_price"] - 1) * 100, s) for s, leg in older.items() if leg["entry_price"])
+                top = [(pct, s) for pct, s in reversed(gains) if pct > 0][:PROFIT_BOOK]
+                for pct, symbol in top:
+                    await sell(symbol, prices[symbol], "profit_booking", f"top {PROFIT_BOOK} by profit: {pct:+.2f}%")
+                for symbol, leg in list(older.items()):
+                    if symbol not in holdings:
+                        continue
+                    held_days = trading_days_between(date.fromisoformat(leg["slot_since"]), today)
+                    if held_days >= MAX_HOLD_DAYS:
+                        pct = (prices[symbol] / leg["entry_price"] - 1) * 100 if leg["entry_price"] else 0.0
+                        await sell(symbol, prices[symbol], "max_hold", f"{held_days} trading days in its slot, {pct:+.2f}%")
+                check["booked"] = True
+
+        # 4. Then the breakouts over the 26 weeks before this week, strongest first, while a slot is free -- once
+        # today's selling is done.
         found = []
-        for symbol, instrument in universe.items():
-            if symbol in holdings or symbol in decided:
+        for symbol, instrument in universe.items() if check.get("booked") else []:
+            if symbol in holdings or symbol in decided or symbol in sold_today:
                 continue
             bars = bars_of.get(symbol)
             if bars is None:
@@ -384,9 +445,10 @@ async def evaluate(ctx) -> None:
             holdings[symbol] = {
                 "instrument_id": str(instrument.id), "quantity": quantity, "entry_price": price,
                 "opened_at": ctx.now.isoformat(), "breakout_pct": round(strength, 2), "breakout_week": this_week.isoformat(),
+                "slot_since": today.isoformat(),
             }
-            bought.append(f"{symbol} @ {price:,.2f} (+{strength:.2f}% over its 52-week high)")
-        check["decided"], check["waiting"] = sorted(decided), waiting
+            bought.append(f"{symbol} @ {price:,.2f} (+{strength:.2f}% over its {BREAKOUT_CANDLES}-week high)")
+        check["decided"], check["waiting"], check["sold"] = sorted(decided), waiting, sorted(sold_today)
         if waiting:
             ctx.wake_at(ctx.now + RETRY_EVERY)
     ctx.state["check"] = check
